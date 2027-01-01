@@ -34,3 +34,7 @@ All paths are under `~/.claude`.
 claude plugin test .
 claude plugin validate .
 ```
+
+## License
+
+MIT
