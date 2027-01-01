@@ -1,0 +1,7 @@
+{
+  "name": "rollover",
+  "owner": { "name": "Nour Shobier" },
+  "plugins": [
+    { "name": "rollover", "source": "./", "description": "Automatic handoff into a cleared session." }
+  ]
+}
