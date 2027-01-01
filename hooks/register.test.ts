@@ -20,6 +20,8 @@ function engine(on: any, tokens: number, clears = true, path = '/c/projects/x/ol
   })
   const log: string[] = []
   const appended: string[] = []
+  const lines: string[] = []
+  const statuses: (string | undefined)[] = []
   const files: Record<string, string> = {}
   // The host may hand over an absolute Windows path.
   const key = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
@@ -40,8 +42,9 @@ function engine(on: any, tokens: number, clears = true, path = '/c/projects/x/ol
     await opts.duringNote?.()
     return { value: { isAnswered: true, text: note } }
   })
-  on('ui.status', () => ({ value: undefined }))
+  on('ui.status', (_: any, e: any) => (statuses.push(e.text), { value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
+  on('ui.log', (_: any, e: any) => (lines.push(e.text), { value: undefined }))
   on('prompt.fill', (_: any, e: any) => (log.push(`fill ${e.text}`), { isFilled: true }))
   on('command.run', (_: any, e: any) => {
     log.push(`run ${e.command}${e.args ? ` ${e.args}` : ''}`)
@@ -53,7 +56,7 @@ function engine(on: any, tokens: number, clears = true, path = '/c/projects/x/ol
   on('classic.Stop', () => ({}))
   on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('prompt.submit', (_: any, e: any) => (log.push(`submit ${e.text}`), opts.drops && e.origin?.kind !== 'composer' ? { drop: 'no' } : { text: e.text }))
-  return { log, appended, clock, files }
+  return { log, appended, clock, files, lines, statuses }
 }
 
 const end = { answer: 'pick 1 or 2', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' as const }
@@ -293,4 +296,34 @@ test('a second rollover adds to the same file of typed messages', async ($, on) 
   await $.prompt.submit(typed('go'))
   await clock.settle()
   expect(log.includes('messages /c/rollover-messages/first-chat.md')).toBe(true)
+})
+
+test('the wait shows a running count, and the end is written in the new chat', async ($, on) => {
+  let done = () => {}
+  const wait = new Promise<void>(r => (done = r))
+  const { lines, statuses, clock } = engine(on, 100000, true, '/c/projects/x/old.jsonl', 4, NOTE, { duringNote: () => wait })
+  await $.command.run({ command: 'rollover' } as any)
+  await clock.advance(3000)
+  expect(statuses.some(s => s?.includes('writing the handoff note (2 s'))).toBe(true)
+  done()
+  await clock.settle()
+  expect(statuses.at(-1)).toBe(undefined)
+  expect(lines.at(-1)?.startsWith('rollover: done.')).toBe(true)
+})
+
+test('a failed handoff says why', async ($, on) => {
+  const { lines, clock } = engine(on, 100000, true, '/c/projects/x/old.jsonl', 4, 'too short')
+  await $.command.run({ command: 'rollover' } as any)
+  await clock.settle()
+  expect(lines.at(-1)?.includes('no usable note')).toBe(true)
+})
+
+test('the plugin is updated during a handoff: the handoff starts again with the held message', async ($, on) => {
+  const { log, clock } = engine(on, 100000, true, '/c/projects/x/old.jsonl', 4, NOTE, { stored: { 'going:old': { at: 10 * DAY - 60e3, asked: true }, 'held:old': ['first'] } })
+  on('command.register', () => ({ value: undefined }))
+  on('session.start', () => ({ cwd: '/c' }))
+  await $.session.start({ cwd: '/c' } as any)
+  await clock.settle()
+  expect(log.includes('run clear')).toBe(true)
+  expect(log.at(-1)).toBe('submit first')
 })

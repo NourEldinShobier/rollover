@@ -63,6 +63,29 @@ Everything researched, compared or rejected, with links and verdicts: ${file}. G
 ${note.slice(end)}`
 }
 
+// A running handoff is marked on disk, so a plugin update in the middle of it can start it again. Older marks are left alone.
+const goingKey = (id: string) => `going:${id}`
+const RESUME_WITHIN = 10 * 60e3
+
+// The seconds tick, so a long wait does not look like a hang. Returns what stops it.
+let ticking: { cancel: () => void } | undefined
+async function progress($: any, step: string) {
+  ticking?.cancel()
+  const started = await $.clock.now()
+  const last = Number(await $.store.get('noteMs').catch(() => 0)) || 0
+  const usual = last ? `, last one took ${Math.round(last / 1000)} s` : ', usually about a minute'
+  const show = (s: number) => $.ui.status(`rollover: ${step} (${s} s${usual}). Messages you send now follow in the new chat.`)
+  show(0)
+  let s = 0
+  ticking = $.clock.every(1000, () => show(++s))
+  return started
+}
+function stopProgress($: any) {
+  ticking?.cancel()
+  ticking = undefined
+  $.ui.status(undefined)
+}
+
 const BUSY = 'rollover is moving to a fresh context. Try again in a moment.'
 
 let pending: string | undefined
@@ -127,6 +150,7 @@ async function release($: any, from: string) {
   const text = held.join('\n\n')
   held = []
   handing = false
+  await $.store.delete(goingKey(from))
   // /rollover with nothing typed since.
   if (!text) return
   const now = await $.session.id()
@@ -163,7 +187,8 @@ ${reply.text}
 
 ${LAST_REPLY}
 ${answer}`
-  $.ui.status('rollover: next message starts a fresh context')
+  // During a handoff the running count stays on screen.
+  if (!handing) $.ui.status('rollover: next message starts a fresh context')
   return true
 }
 
@@ -197,11 +222,11 @@ Old transcript, if the note is missing something (grep it): ${root}/${id}/${id}.
       const listed = await $.process.run(['node', '-e', MESSAGES_JS, `${root}/${id}/${id}.jsonl`, messages, id])
       if (listed.exitCode !== 0) throw new Error(listed.stderr)
     }
-    $.ui.toast('Handed off to a fresh context.')
+    $.ui.log(`rollover: done. This is the new chat, and the handoff note is loaded.${held.length ? ' Sending your message now.' : ' Send your next message.'}`)
   } catch (error) {
-    $.ui.toast(`Handoff incomplete, old session kept: ${error}`)
+    $.ui.log(`rollover: the handoff did not finish, and the old chat is kept. Reason: ${error instanceof Error ? error.message : error}`)
   }
-  $.ui.status(undefined)
+  stopProgress($)
   // The held message is sent whether or not the clear worked, so it is never lost.
   await release($, id)
 }
@@ -234,20 +259,24 @@ async function pass(e: any, next: any) {
 
 // Typed messages are held from here on, so every path ends by sending them.
 async function holdAndRollover($: any, asked = false) {
-  let ready = pending !== undefined
+  const had = pending !== undefined
+  let ready = had
   try {
-    $.ui.status('rollover: writing the handoff note, messages you send now follow in the new chat')
+    const started = await progress($, ready ? 'moving to the new chat' : 'writing the handoff note')
+    await $.store.set(goingKey(await $.session.id()), { at: started, asked })
     const joined = writing !== undefined
     // A joined note may have been started before the last reply and come back stale.
     if (!ready) ready = (await prepare($)) || (joined && (await prepare($)))
+    if (ready && !joined && !had) await $.store.set('noteMs', (await $.clock.now()) - started)
   } catch {}
   const note = pending
   pending = undefined
   if (ready && note) return rollover($, note)
   // Another message got in first: try again after its answer. Otherwise the note failed.
   if (!asked && running === undefined && !sent) retryAt = (await $.clock.now()) + 3600e3
-  $.ui.status(undefined)
-  $.ui.toast(asked ? 'No handoff: a reply, agents or background work running, or no note came back.' : 'No handoff this time. Your message was sent in this chat.')
+  const why = (await working($)) ? 'a reply, an agent or background work is still running' : 'Claude returned no usable note'
+  stopProgress($)
+  $.ui.log(`rollover: no handoff, because ${why}. This chat continues.${asked ? ' Type /rollover to try again.' : ''}`)
   await release($, await $.session.id())
 }
 
@@ -262,7 +291,14 @@ export const register: Register = (on, options) => {
     // Left over from a handoff that a reload or an exit cut off. Offered, not sent: it may be old by now.
     const key = heldKey(await $.session.id())
     const left = handing ? undefined : await $.store.get(key)
-    if (Array.isArray(left) && left.length) {
+    const going: any = handing ? undefined : await $.store.get(goingKey(await $.session.id()))
+    if (going && (await $.clock.now()) - going.at < RESUME_WITHIN) {
+      handing = true
+      held = Array.isArray(left) ? left : []
+      $.ui.log('rollover: the plugin was reloaded during a handoff. Starting it again.')
+      $.clock.after(0, () => void holdAndRollover($, going.asked))
+    } else if (going) await $.store.delete(goingKey(await $.session.id()))
+    if (!handing && Array.isArray(left) && left.length) {
       if (await refill($, left.join('\n\n'), 'A handoff was interrupted before your message was sent.')) await $.store.delete(key)
     }
     return next(e)
@@ -276,7 +312,7 @@ export const register: Register = (on, options) => {
     handing = true
     // $.clock.after runs once this dispatch resolves, so the fork does not hold the command.
     $.clock.after(0, () => void holdAndRollover($, true))
-    return { text: 'Writing the handoff note. Messages you send now are kept and sent in the new chat.' }
+    return { text: 'Writing the handoff note, usually about a minute. The line under the input box counts the seconds. Messages you send now are kept and sent in the new chat.' }
   })
 
   on('classic.Stop', ($, e, next) => {
