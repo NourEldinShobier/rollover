@@ -1,6 +1,6 @@
 {
   "name": "rollover",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Automatic handoff: once a chat is over a context limit (and old enough, if you set a minimum age), carry a note into a cleared session on your next message",
   "userConfig": {
     "limitTokens": {

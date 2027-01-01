@@ -6,7 +6,7 @@ const typed = (text: string) => ({ text, wait: false, origin: { kind: 'composer'
 
 const DAY = 864e5
 
-function engine(on: any, tokens: number, clears = true, path = '/c/projects/x/old.jsonl', ageDays = 4, note = NOTE, opts: { writeFails?: boolean; duringNote?: () => Promise<unknown>; duringClear?: () => Promise<unknown>; drops?: boolean; stored?: Record<string, unknown> } = {}) {
+function engine(on: any, tokens: number, clears = true, path = '/c/projects/x/old.jsonl', ageDays = 4, note = NOTE, opts: { writeFails?: boolean; duringNote?: () => Promise<unknown>; duringClear?: () => Promise<unknown>; drops?: boolean; turns?: number; coldFirst?: boolean; stored?: Record<string, unknown> } = {}) {
   let id = 'old'
   on('session.id', () => ({ value: id }))
   on('session.info', () => ({ value: { transcriptPath: path } }))
@@ -19,6 +19,7 @@ function engine(on: any, tokens: number, clears = true, path = '/c/projects/x/ol
     return { value: { exitCode: 0, stdout: isArchive ? '' : 'My session', stderr: '' } }
   })
   const log: string[] = []
+  on('session.turns', () => ({ value: opts.turns ?? 3 }))
   const appended: string[] = []
   const lines: string[] = []
   const statuses: (string | undefined)[] = []
@@ -40,6 +41,7 @@ function engine(on: any, tokens: number, clears = true, path = '/c/projects/x/ol
   on('agent.list', () => ({ value: [] }))
   on('model.fork', async () => {
     await opts.duringNote?.()
+    if (opts.coldFirst) return (opts.coldFirst = false), { value: null }
     return { value: { isAnswered: true, text: note } }
   })
   on('ui.status', (_: any, e: any) => (statuses.push(e.text), { value: undefined }))
@@ -326,4 +328,34 @@ test('the plugin is updated during a handoff: the handoff starts again with the 
   await clock.settle()
   expect(log.includes('run clear')).toBe(true)
   expect(log.at(-1)).toBe('submit first')
+})
+
+test('the app was restarted after the note was written: the note is still used', async ($, on) => {
+  const { log, appended, clock } = engine(on, 450000, true, '/c/projects/x/old.jsonl', 4, 'too short', { stored: { 'note:old': { text: `kept ${NOTE}`, turns: 3 } } })
+  await $.prompt.submit(typed('hello'))
+  await clock.settle()
+  expect(appended[0]?.includes('kept N')).toBe(true)
+  expect(log.at(-1)).toBe('submit hello')
+})
+
+test('a kept note from before the last turn is not used', async ($, on) => {
+  const { appended, clock } = engine(on, 450000, true, '/c/projects/x/old.jsonl', 4, NOTE, { turns: 4, stored: { 'note:old': { text: `stale ${NOTE}`, turns: 3 } } })
+  await $.prompt.submit(typed('hello'))
+  await clock.settle()
+  expect(appended[0]?.includes('stale')).toBe(false)
+})
+
+test('a reopened chat cannot write a note yet: the message is answered, and the next one hands off', async ($, on) => {
+  const { log, lines, clock } = engine(on, 450000, true, '/c/projects/x/old.jsonl', 4, NOTE, { coldFirst: true })
+  await $.prompt.submit(typed('first'))
+  await clock.settle()
+  expect(log).toEqual(['submit first'])
+  expect(lines.at(-1)?.includes('just reopened')).toBe(true)
+  await $.turn.start({ text: 'first', turnId: 't' })
+  await $.turn.complete(end)
+  await clock.settle()
+  await $.prompt.submit(typed('second'))
+  await clock.settle()
+  expect(log.includes('run clear')).toBe(true)
+  expect(log.at(-1)).toBe('submit second')
 })

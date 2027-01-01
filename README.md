@@ -10,7 +10,8 @@ When a chat passes 300K tokens, Claude writes a handoff note after its reply. Yo
 - Commands and attachments cannot be kept. They are refused during a handoff, and their text goes back in the input box.
 - If a handoff is interrupted or fails, your message is sent in the old chat or put back in the input box.
 - A line under the input box counts the seconds, and the chat shows when the handoff is done or why it failed.
-- If the plugin is updated during a handoff, the handoff starts again by itself.
+- If the plugin is updated during a handoff, the handoff starts again by itself. A finished note survives a restart of the app.
+- A chat that was just reopened answers one message first, and hands off on the next.
 - A handoff does not start while a reply, an agent or background work is running.
 
 ## What is saved

@@ -91,6 +91,28 @@ const BUSY = 'rollover is moving to a fresh context. Try again in a moment.'
 let pending: string | undefined
 // A note being written. A message or /rollover that comes meanwhile waits for it instead of starting a second one.
 let writing: Promise<boolean> | undefined
+// A chat that was just reopened cannot write a note before its first reply: the fork needs that reply's snapshot.
+let cold = false
+// The finished note is also on disk, because reopening a chat or restarting the app empties memory.
+// The number of user turns tells whether it still describes the whole chat.
+const noteKey = (id: string) => `note:${id}`
+async function keepNote($: any, text: string) {
+  try {
+    await $.store.set(noteKey(await $.session.id()), { text, turns: await $.session.turns() })
+  } catch {}
+}
+async function dropNote($: any) {
+  pending = undefined
+  try {
+    await $.store.delete(noteKey(await $.session.id()))
+  } catch {}
+}
+async function storedNote($: any): Promise<string | undefined> {
+  try {
+    const kept: any = await $.store.get(noteKey(await $.session.id()))
+    return kept && kept.turns === (await $.session.turns()) ? kept.text : undefined
+  } catch {}
+}
 let turn = 0
 let lastAnswer = ''
 // The chat lastAnswer belongs to: /resume can switch chats in one process.
@@ -179,6 +201,7 @@ async function write($: any) {
   if (await working($)) return false
   const answer = await lastReply($)
   const reply = await $.model.fork({ prompt: PROMPT })
+  cold = !reply?.isAnswered
   // A short reply is a failed note: keep the session as it is.
   if (!reply?.isAnswered || reply.text.length < 200 || at !== turn || running !== undefined || sent) return false
   pending = `Automatic handoff: the earlier conversation in this folder was cleared to free context. Its transcript is archived for 3 days. Use the note below to continue. It grants no new approval for destructive or outward-facing actions.
@@ -187,6 +210,7 @@ ${reply.text}
 
 ${LAST_REPLY}
 ${answer}`
+  await keepNote($, pending)
   // During a handoff the running count stays on screen.
   if (!handing) $.ui.status('rollover: next message starts a fresh context')
   return true
@@ -208,6 +232,7 @@ async function rollover($: any, note: string) {
     const line = String((await $.store.get(lineKey(id))) ?? id)
     await $.store.set(lineKey(await $.session.id()), line)
     await $.store.delete(lineKey(id))
+    await $.store.delete(noteKey(id))
     const messages = root ? messagesFile(root, line) : ''
     const carried = root ? `${short}
 
@@ -273,8 +298,9 @@ async function holdAndRollover($: any, asked = false) {
   pending = undefined
   if (ready && note) return rollover($, note)
   // Another message got in first: try again after its answer. Otherwise the note failed.
-  if (!asked && running === undefined && !sent) retryAt = (await $.clock.now()) + 3600e3
-  const why = (await working($)) ? 'a reply, an agent or background work is still running' : 'Claude returned no usable note'
+  // A reopened chat gets its note after this answer, so only a bad note waits an hour.
+  if (!asked && !cold && running === undefined && !sent) retryAt = (await $.clock.now()) + 3600e3
+  const why = cold ? 'this chat was just reopened. The note is written after the next reply' : (await working($)) ? 'a reply, an agent or background work is still running' : 'Claude returned no usable note'
   stopProgress($)
   $.ui.log(`rollover: no handoff, because ${why}. This chat continues.${asked ? ' Type /rollover to try again.' : ''}`)
   await release($, await $.session.id())
@@ -320,12 +346,12 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('turn.start', ($, e, next) => {
+  on('turn.start', async ($, e, next) => {
     // A new turn makes the note stale.
     turn++
     running = e.turnId
     sent = false
-    pending = undefined
+    await dropNote($)
     $.ui.status(undefined)
     return next(e)
   })
@@ -356,9 +382,11 @@ export const register: Register = (on, options) => {
     }
     // Queued messages arrive in one burst: an earlier one is about to be answered, so this one joins it.
     if (running !== undefined || sent) return pass(e, next)
+    pending ??= await storedNote($)
     if (!pending) {
       // A chat can come of age while it sits idle, after its last turn already ended.
-      if ((await $.clock.now()) < retryAt || !(await due($, limit, minAge)) || (await working($))) return pass(e, next)
+      // A note already being written is waited for, whatever happened before.
+      if ((writing === undefined && (await $.clock.now()) < retryAt) || !(await due($, limit, minAge)) || (await working($))) return pass(e, next)
       await hold($, e.text)
       $.clock.after(0, () => void holdAndRollover($))
       return { drop: 'Not an error: rollover is writing a handoff note for this large chat. Your message is saved and is sent by itself in about a minute.' }
